@@ -1,0 +1,90 @@
+# Template para Veracode SAST (Static Application Security Testing)
+# Ubicación: Repositorio devsecops/veracode-templates/veracode-sast-scan.yml
+
+parameters:
+- name: veracodeConnection
+  type: string
+  displayName: 'Veracode Service Connection'
+  
+- name: applicationName
+  type: string
+  displayName: 'Nombre de la aplicación en Veracode'
+  
+- name: artifactPath
+  type: string
+  displayName: 'Ruta del artefacto a escanear'
+  
+- name: scanTimeout
+  type: number
+  displayName: 'Timeout del escaneo en minutos'
+  default: 120
+
+- name: criticality
+  type: string
+  displayName: 'Criticidad de la aplicación'
+  default: 'Medium'
+  values:
+    - VeryHigh
+    - High
+    - Medium
+    - Low
+    - VeryLow
+
+- name: failBuildOnPolicyViolation
+  type: boolean
+  displayName: 'Fallar build si viola políticas de seguridad'
+  default: false
+
+- name: sandboxName
+  type: string
+  displayName: 'Nombre del Sandbox (opcional para dev/qa)'
+  default: ''
+
+steps:
+# Preparar artefacto para Veracode
+- task: CopyFiles@2
+  displayName: 'Copiar artefacto para escaneo'
+  inputs:
+    sourceFolder: '${{ parameters.artifactPath }}'
+    contents: |
+      **/*.war
+      **/*.jar
+      **/*.ear
+    targetFolder: '$(Build.ArtifactStagingDirectory)/veracode'
+
+# Upload and Scan con Veracode
+- task: Veracode@3
+  displayName: 'Veracode SAST - Escaneo Estático'
+  inputs:
+    ConnectionDetailsSelection: 'Service Connection'
+    AnalysisService: '${{ parameters.veracodeConnection }}'
+    veracodeAppProfile: '${{ parameters.applicationName }}'
+    version: '$(Build.BuildNumber)'
+    filepath: '$(Build.ArtifactStagingDirectory)/veracode'
+    failBuildIfUploadAndScanBuildStepFails: ${{ parameters.failBuildOnPolicyViolation }}
+    importResults: true
+    failBuildOnPolicyFail: ${{ parameters.failBuildOnPolicyViolation }}
+    maximumWaitTime: '${{ parameters.scanTimeout }}'
+    ${{ if ne(parameters.sandboxName, '') }}:
+      sandboxName: '${{ parameters.sandboxName }}'
+
+# Descargar resultados detallados
+- task: Veracode Flaw Importer@3
+  displayName: 'Importar Resultados SAST'
+  inputs:
+    ConnectionDetailsSelection: 'Service Connection'
+    AnalysisService: '${{ parameters.veracodeConnection }}'
+    veracodeAppProfile: '${{ parameters.applicationName }}'
+    importType: 'All Unmitigated Flaws Violating Policy'
+    workItemType: 'Issue'
+    area: '$(System.TeamProject)'
+    flawImportLimit: '1000'
+  continueOnError: true
+
+# Publicar resultados como artefacto
+- task: PublishBuildArtifacts@1
+  displayName: 'Publicar Resultados SAST'
+  inputs:
+    pathToPublish: '$(Build.ArtifactStagingDirectory)/veracode'
+    artifactName: 'veracode-sast-results'
+  condition: always()

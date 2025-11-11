@@ -1,0 +1,165 @@
+# Pipeline para ambiente de Desarrollo
+# Se ejecuta en todas las ramas excepto main y master
+# Incluye: SonarCloud + Veracode SCA + Veracode SAST
+
+trigger:
+  branches:
+    include:
+      - '*'
+    exclude:
+      - main
+      - master
+
+resources:
+  repositories:
+  - repository: DevopsRepo
+    type: git
+    name: Inovabiz_Demos/devops-resources
+    ref: 'refs/heads/master'
+  - repository: DevSecOpsRepo
+    type: git
+    name: devsecops/veracode-templates
+    ref: 'refs/heads/main'
+
+variables:
+- group: pipeline-S701-Veracode-Pipelines-variables
+- group: EAP-INT-Desa-vars
+
+stages:
+- stage: Build
+  displayName: 'Build Stage'
+  pool:
+    vmImage: '$(vmImageName)'
+  jobs:
+  - job: BuildJob
+    displayName: 'Build Application'
+    steps:
+
+    # Checkout del código
+    - checkout: self
+      fetchDepth: 0
+      displayName: 'Checkout Source Code'
+
+    # Generar archivo de variables de entorno
+    - template: /helpers/generate-env-file-v3.yml@DevopsRepo
+      parameters:
+        OrganizationName: '$(azureDevOpsOrganizationName)'
+        ProjectName: '$(azureDevOpsProjectName)'
+        EnvGroupName: '$(azureDevOpsEnvGroupName).dev'
+        DestinationFolder: '$(System.DefaultWorkingDirectory)/prjConciliaciones/src/main/resources/application.properties'
+
+    # Instalar JDK 17
+    - task: JavaToolInstaller@0
+      displayName: 'Instalar JDK 17'
+      inputs:
+        versionSpec: '17'
+        jdkArchitectureOption: 'x64'
+        jdkSourceOption: 'PreInstalled'
+
+    # Veracode SCA - Análisis de Dependencias (ANTES del build)
+    - template: veracode-sca-scan.yml@DevSecOpsRepo
+      parameters:
+        veracodeConnection: '$(veracodeServiceConnection)'
+        projectPath: '$(System.DefaultWorkingDirectory)/prjConciliaciones'
+        srcAutoScanType: 'maven'
+        failBuildOnResults: false
+
+    # Build Java Maven con SonarCloud (MANTENER COMO ESTABA)
+    - template: /builders/java-maven-build-sonar.yml@DevopsRepo
+      parameters:
+        sonarCloudServiceConnection: '$(sonarCloudServiceConnection)'
+        sonarCloudOrganizationName: '$(sonarCloudOrganizationName)'
+        sonarCloudProjectKey: '$(sonarCloudProjectKey)'
+        sonarCloudProjectName: '$(sonarCloudProjectName)'
+        mavenPomFile: 'prjConciliaciones/pom.xml'
+        mavenGoals: 'clean package'
+        mavenOptions: '-Dmaven.test.failure.ignore=true -Xmx3072m -Dproject.timeout=3600 -Dbcch.project.env=$(MAVEN_PROJECT_ENV) -Dbcch.project.name=$(MAVEN_PROJECT_FINALNAME) -Dbcch.project.extension=$(MAVEN_PROJECT_EXTENSION) -Dbcch.project.version=minor'
+        mavenTestResultsPattern: '**/surefire-reports/TEST-*.xml'
+        junitReportPath: '$(System.DefaultWorkingDirectory)/prjConciliaciones/target/surefire-reports'
+        jacocoXmlReportPath: '$(System.DefaultWorkingDirectory)/prjConciliaciones/target/site/jacoco/jacoco.xml'
+        jdkVersion: '17'
+        sonarSources: 'prjConciliaciones/src/main/java'
+        sonarTests: 'prjConciliaciones/src/test/java'
+        sonarBinaries: '$(System.DefaultWorkingDirectory)/prjConciliaciones/target/classes'
+        sonarCoverageExclusions: '**/ProyectoSpringBootBaseApplication.java,**/config/**,**/dto/**,**/model/**,**/entity/**,**/entities/**,**/exception/**,**/exceptions/**,**/util/**,**/utils/**,**/constant/**,**/constants/**,**/example/**'
+
+    # Verificar artefacto generado
+    - script: |
+        echo "Verificando si se generó el artefacto..."
+        if [ -f "$(Build.SourcesDirectory)/prjConciliaciones/target/$(MAVEN_PROJECT_FINALNAME).$(MAVEN_PROJECT_EXTENSION)" ]; then
+          echo "✅ Artefacto generado correctamente:"
+          ls -lh $(Build.SourcesDirectory)/prjConciliaciones/target/$(MAVEN_PROJECT_FINALNAME).$(MAVEN_PROJECT_EXTENSION)
+        else
+          echo "❌ No se encontró el archivo esperado."
+          echo "Contenido de la carpeta target:"
+          ls -lh $(Build.SourcesDirectory)/prjConciliaciones/target || echo "target no existe"
+          exit 1
+        fi
+      displayName: 'Verificar artefacto generado'
+
+    # Publicar artefactos
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish Build Artifacts'
+      inputs:
+        pathToPublish: '$(Build.SourcesDirectory)/prjConciliaciones/target'
+        artifactName: '$(Build.BuildId)-dev'
+
+- stage: SecurityScan
+  displayName: 'Security Analysis'
+  dependsOn: Build
+  condition: succeeded()
+  pool:
+    vmImage: '$(vmImageName)'
+  jobs:
+  - job: VeracodeSAST
+    displayName: 'Veracode SAST'
+    steps:
+    
+    # Descargar artefactos del stage anterior
+    - task: DownloadBuildArtifacts@0
+      displayName: 'Download Build Artifacts'
+      inputs:
+        buildType: 'current'
+        downloadType: 'single'
+        artifactName: '$(Build.BuildId)-dev'
+        downloadPath: '$(System.ArtifactsDirectory)'
+
+    # Veracode SAST - Análisis Estático (DESPUÉS del build)
+    - template: veracode-sast-scan.yml@DevSecOpsRepo
+      parameters:
+        veracodeConnection: '$(veracodeServiceConnection)'
+        applicationName: '$(veracodeAppName)-DEV'
+        artifactPath: '$(System.ArtifactsDirectory)/$(Build.BuildId)-dev'
+        scanTimeout: 120
+        criticality: 'Medium'
+        failBuildOnPolicyViolation: false
+        sandboxName: '$(Build.SourceBranchName)'
+
+- stage: Deploy
+  displayName: 'Deploy Stage'
+  dependsOn: SecurityScan
+  condition: succeeded()
+  pool:
+    vmImage: '$(vmImageName)'
+  jobs:
+  - deployment: DeployJob
+    displayName: 'Deploy to Development'
+    environment: '$(environmentName)-dev'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: DownloadBuildArtifacts@0
+            displayName: 'Download Build Artifacts'
+            inputs:
+              buildType: 'current'
+              downloadType: 'single'
+              artifactName: '$(Build.BuildId)-dev'
+              downloadPath: '$(System.ArtifactsDirectory)'
+
+          - script: |
+              echo "Deploying to $(environmentName)-dev environment..."
+              echo "Build artifacts downloaded to: $(System.ArtifactsDirectory)"
+              echo "Artifact: $(MAVEN_PROJECT_FINALNAME).$(MAVEN_PROJECT_EXTENSION)"
+              ls -lh $(System.ArtifactsDirectory)/$(Build.BuildId)-dev/
+            displayName: 'Deploy Application'

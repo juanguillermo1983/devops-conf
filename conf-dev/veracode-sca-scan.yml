@@ -1,0 +1,47 @@
+# Template para Veracode SCA (Software Composition Analysis)
+# Ubicación: Repositorio devsecops/veracode-templates/veracode-sca-scan.yml
+
+parameters:
+- name: veracodeConnection
+  type: string
+  displayName: 'Veracode Service Connection'
+  
+- name: projectPath
+  type: string
+  displayName: 'Ruta del proyecto a analizar'
+  default: '$(System.DefaultWorkingDirectory)'
+
+- name: srcAutoScanType
+  type: string
+  displayName: 'Tipo de escaneo automático'
+  default: 'maven'
+  values:
+    - maven
+    - gradle
+    - npm
+    - pip
+
+- name: failBuildOnResults
+  type: boolean
+  displayName: 'Fallar build si se encuentran vulnerabilidades críticas'
+  default: false
+
+steps:
+# Instalar Veracode SCA Agent
+- script: |
+    echo "Descargando Veracode SCA Agent..."
+    curl -sSL https://download.sourceclear.com/ci.sh | bash -s scan ${{ parameters.projectPath }} \
+      --update-advisor \
+      --allow-dirty
+  displayName: 'Veracode SCA - Análisis de Dependencias'
+  env:
+    SRCCLR_API_TOKEN: $(VERACODE_SCA_TOKEN)
+  continueOnError: ${{ not(parameters.failBuildOnResults) }}
+
+# Publicar resultados
+- task: PublishBuildArtifacts@1
+  displayName: 'Publicar Resultados SCA'
+  inputs:
+    pathToPublish: '$(System.DefaultWorkingDirectory)/veracode-sca-results'
+    artifactName: 'veracode-sca-results'
+  condition: always()
