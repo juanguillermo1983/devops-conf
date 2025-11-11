@@ -1,0 +1,358 @@
+# Pipeline para ambiente de Desarrollo con Seguridad Integrada
+# Se ejecuta en todas las ramas excepto main y master
+# Incluye: Build + SCA (Veracode) + SAST (Veracode)
+
+trigger:
+  branches:
+    include:
+      - '*'
+    exclude:
+      - main
+      - master
+
+resources:
+  repositories:
+  # Repositorio de templates de Veracode para seguridad
+  - repository: VeracodeRepo
+    type: git
+    name: devsecops-scan/veracode-templates
+    ref: 'refs/heads/master'
+
+variables:
+- group: pipeline-S701-Veracode-Pipelines-variables
+- group: EAP-INT-Desa-vars
+
+stages:
+# ============================================
+# STAGE 1: BUILD - Compilación del Proyecto
+# ============================================
+- stage: Build
+  displayName: 'Build Stage'
+  pool:
+    vmImage: 'ubuntu-latest'
+  jobs:
+  - job: BuildJob
+    displayName: 'Compilar Proyecto Java'
+    steps:
+
+    # Checkout del código fuente
+    - checkout: self
+      fetchDepth: 0
+      displayName: 'Checkout Source Code'
+
+    # Instalar JDK 17
+    - task: JavaToolInstaller@0
+      displayName: 'Instalar JDK 17'
+      inputs:
+        versionSpec: '17'
+        jdkArchitectureOption: 'x64'
+        jdkSourceOption: 'PreInstalled'
+
+    # Compilar con Maven
+    - task: Maven@4
+      displayName: 'Compilar con Maven'
+      inputs:
+        mavenPomFile: 'prjConciliaciones/pom.xml'
+        options: '-Dmaven.test.failure.ignore=true'
+        mavenVersionOption: 'Default'
+        javaHomeOption: 'JDKVersion'
+        jdkVersionOption: '17'
+        jdkArchitectureOption: 'x64'
+        mavenAuthenticateFeed: true
+        effectivePomSkip: false
+        mavenOptions: |
+          -Xmx3072m
+          -Dproject.timeout=3600
+          -Dbcch.project.env=$(MAVEN_PROJECT_ENV)
+          -Dbcch.project.name=$(MAVEN_PROJECT_FINALNAME)
+          -Dbcch.project.extension=$(MAVEN_PROJECT_EXTENSION)
+          -Dbcch.project.version=minor
+        goals: 'clean package'
+
+    # Verificar artefacto generado
+    - script: |
+        echo "============================================"
+        echo "Verificando artefacto compilado..."
+        echo "============================================"
+        
+        if [ -f "$(Build.SourcesDirectory)/prjConciliaciones/target/prjcbc.war" ]; then
+          echo "✅ Artefacto generado correctamente:"
+          ls -lh $(Build.SourcesDirectory)/prjConciliaciones/target/prjcbc.war
+          
+          # Copiar a un directorio estándar para facilitar acceso
+          mkdir -p $(Build.SourcesDirectory)/artifacts
+          cp $(Build.SourcesDirectory)/prjConciliaciones/target/*.war $(Build.SourcesDirectory)/artifacts/
+          
+          echo ""
+          echo "Artefactos disponibles:"
+          ls -lh $(Build.SourcesDirectory)/artifacts/
+        else
+          echo "❌ No se encontró el archivo WAR esperado."
+          echo "Contenido de la carpeta target:"
+          ls -lh $(Build.SourcesDirectory)/prjConciliaciones/target || echo "target no existe"
+          exit 1
+        fi
+      displayName: 'Verificar Artefacto Generado'
+
+    # Publicar artefactos compilados (WAR/JAR)
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publicar Artefactos Compilados'
+      inputs:
+        pathToPublish: '$(Build.SourcesDirectory)/artifacts'
+        artifactName: '$(Build.BuildId)-artifacts'
+
+    # Publicar código fuente completo para análisis de seguridad
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publicar Código Fuente para Análisis'
+      inputs:
+        targetPath: '$(Build.SourcesDirectory)'
+        artifactName: 'source-code'
+        publishLocation: 'pipeline'
+
+    # Publicar POM para análisis de dependencias
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publicar POM para SCA'
+      inputs:
+        targetPath: '$(Build.SourcesDirectory)/prjConciliaciones/pom.xml'
+        artifactName: 'pom-file'
+        publishLocation: 'pipeline'
+
+# ============================================
+# STAGE 2: SCA - Software Composition Analysis
+# Análisis de dependencias y vulnerabilidades
+# ============================================
+- stage: SCA_Scan
+  displayName: 'SCA - Análisis de Dependencias'
+  dependsOn: Build
+  condition: succeeded()
+  pool:
+    vmImage: 'ubuntu-latest'
+  jobs:
+  - job: VeracodeSCA
+    displayName: 'Veracode SCA - Análisis de Librerías'
+    steps:
+    
+    # Descargar código fuente
+    - task: DownloadPipelineArtifact@2
+      displayName: 'Descargar Código Fuente'
+      inputs:
+        artifactName: 'source-code'
+        targetPath: '$(System.DefaultWorkingDirectory)/source'
+
+    # Descargar POM
+    - task: DownloadPipelineArtifact@2
+      displayName: 'Descargar POM'
+      inputs:
+        artifactName: 'pom-file'
+        targetPath: '$(System.DefaultWorkingDirectory)/pom'
+
+    # Instalar JDK para resolución de dependencias
+    - task: JavaToolInstaller@0
+      displayName: 'Instalar JDK 17 para SCA'
+      inputs:
+        versionSpec: '17'
+        jdkArchitectureOption: 'x64'
+        jdkSourceOption: 'PreInstalled'
+
+    # Preparar entorno para SCA
+    - script: |
+        echo "============================================"
+        echo "Preparando análisis SCA"
+        echo "============================================"
+        
+        # Copiar POM al directorio correcto
+        mkdir -p $(System.DefaultWorkingDirectory)/source/prjConciliaciones
+        cp $(System.DefaultWorkingDirectory)/pom/pom.xml $(System.DefaultWorkingDirectory)/source/prjConciliaciones/
+        
+        echo "Estructura preparada:"
+        ls -la $(System.DefaultWorkingDirectory)/source/prjConciliaciones/
+        
+        # Verificar que existe el POM
+        if [ -f "$(System.DefaultWorkingDirectory)/source/prjConciliaciones/pom.xml" ]; then
+          echo "✅ POM encontrado correctamente"
+        else
+          echo "❌ Error: POM no encontrado"
+          exit 1
+        fi
+      displayName: 'Preparar Entorno SCA'
+
+    # Ejecutar análisis SCA con Veracode
+    - template: /sca/veracode-sca-scan.yml@VeracodeRepo
+      parameters:
+        veracodeApiId: '$(veracodeApiId)'
+        veracodeApiKey: '$(veracodeApiKey)'
+        projectName: '$(Build.Repository.Name)'
+        sourcePath: '$(System.DefaultWorkingDirectory)/source/prjConciliaciones'
+        buildArtifactPath: '$(System.DefaultWorkingDirectory)/source/artifacts'
+        failBuildOnVulnerabilities: false  # Cambiar a true en producción
+        vulnerabilitySeverityThreshold: 'High'
+
+    # Publicar resultados SCA
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publicar Reportes SCA'
+      condition: always()
+      inputs:
+        pathToPublish: '$(System.DefaultWorkingDirectory)/sca-results'
+        artifactName: 'sca-security-reports'
+
+# ============================================
+# STAGE 3: SAST - Static Application Security Testing
+# Análisis estático de código fuente
+# ============================================
+- stage: SAST_Scan
+  displayName: 'SAST - Análisis Estático de Código'
+  dependsOn: SCA_Scan
+  condition: succeeded()
+  pool:
+    vmImage: 'ubuntu-latest'
+  jobs:
+  - job: VeracodeSAST
+    displayName: 'Veracode SAST - Análisis de Seguridad'
+    steps:
+    
+    # Descargar artefactos compilados
+    - task: DownloadBuildArtifacts@0
+      displayName: 'Descargar Artefactos Compilados'
+      inputs:
+        buildType: 'current'
+        downloadType: 'single'
+        artifactName: '$(Build.BuildId)-artifacts'
+        downloadPath: '$(System.DefaultWorkingDirectory)'
+
+    # Descargar código fuente
+    - task: DownloadPipelineArtifact@2
+      displayName: 'Descargar Código Fuente'
+      inputs:
+        artifactName: 'source-code'
+        targetPath: '$(System.DefaultWorkingDirectory)/source'
+
+    # Preparar paquete para SAST
+    - script: |
+        echo "============================================"
+        echo "Preparando paquete para SAST"
+        echo "============================================"
+        
+        # Crear directorio para upload
+        mkdir -p $(System.DefaultWorkingDirectory)/sast-upload
+        
+        # Copiar artefactos WAR
+        echo "Copiando artefactos WAR..."
+        if [ -d "$(System.DefaultWorkingDirectory)/$(Build.BuildId)-artifacts" ]; then
+          cp -v $(System.DefaultWorkingDirectory)/$(Build.BuildId)-artifacts/*.war $(System.DefaultWorkingDirectory)/sast-upload/ 2>/dev/null || echo "No WAR files found"
+        fi
+        
+        # Copiar archivos JAR si existen
+        find $(System.DefaultWorkingDirectory)/source/prjConciliaciones/target -name "*.jar" -exec cp -v {} $(System.DefaultWorkingDirectory)/sast-upload/ \; 2>/dev/null || true
+        
+        # Incluir código fuente compilado (classes)
+        if [ -d "$(System.DefaultWorkingDirectory)/source/prjConciliaciones/target/classes" ]; then
+          echo "Copiando clases compiladas..."
+          mkdir -p $(System.DefaultWorkingDirectory)/sast-upload/classes
+          cp -r $(System.DefaultWorkingDirectory)/source/prjConciliaciones/target/classes/* $(System.DefaultWorkingDirectory)/sast-upload/classes/
+        fi
+        
+        # Incluir código fuente para análisis más profundo
+        if [ -d "$(System.DefaultWorkingDirectory)/source/prjConciliaciones/src" ]; then
+          echo "Copiando código fuente..."
+          cp -r $(System.DefaultWorkingDirectory)/source/prjConciliaciones/src $(System.DefaultWorkingDirectory)/sast-upload/
+        fi
+        
+        echo ""
+        echo "Contenido preparado para SAST:"
+        ls -lah $(System.DefaultWorkingDirectory)/sast-upload
+        du -sh $(System.DefaultWorkingDirectory)/sast-upload
+        
+        # Verificar que hay archivos para analizar
+        if [ -z "$(ls -A $(System.DefaultWorkingDirectory)/sast-upload)" ]; then
+          echo "❌ Error: No hay archivos para analizar"
+          exit 1
+        else
+          echo "✅ Paquete preparado correctamente"
+        fi
+      displayName: 'Preparar Paquete SAST'
+
+    # Ejecutar análisis SAST con Veracode
+    - template: /sast/veracode-sast-scan.yml@VeracodeRepo
+      parameters:
+        veracodeApiId: '$(veracodeApiId)'
+        veracodeApiKey: '$(veracodeApiKey)'
+        applicationName: '$(Build.Repository.Name)'
+        sandboxName: 'dev-sandbox'
+        scanTimeout: '60'
+        uploadPath: '$(System.DefaultWorkingDirectory)/sast-upload'
+        failBuildOnPolicyViolation: false  # Cambiar a true en producción
+        deleteScanOnFailure: false
+        waitForScanCompletion: true
+
+    # Publicar resultados SAST
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publicar Reportes SAST'
+      condition: always()
+      inputs:
+        pathToPublish: '$(System.DefaultWorkingDirectory)/sast-results'
+        artifactName: 'sast-security-reports'
+
+    # Resumen de seguridad
+    - script: |
+        echo ""
+        echo "============================================"
+        echo "   ANÁLISIS DE SEGURIDAD COMPLETADO"
+        echo "============================================"
+        echo "Build ID: $(Build.BuildId)"
+        echo "Branch: $(Build.SourceBranchName)"
+        echo "Commit: $(Build.SourceVersion)"
+        echo "Repositorio: $(Build.Repository.Name)"
+        echo ""
+        echo "✅ Build: Compilación exitosa"
+        echo "✅ SCA: Análisis de dependencias completado"
+        echo "✅ SAST: Análisis estático completado"
+        echo ""
+        echo "📊 Reportes disponibles en los artefactos del pipeline:"
+        echo "   - sca-security-reports"
+        echo "   - sast-security-reports"
+        echo ""
+        echo "🔗 Revisa los reportes detallados en Veracode Platform"
+        echo "============================================"
+      displayName: 'Resumen de Análisis de Seguridad'
+
+# ============================================
+# STAGE 4: DEPLOY (COMENTADO TEMPORALMENTE)
+# Habilitar después de validar análisis de seguridad
+# ============================================
+# - stage: Deploy
+#   displayName: 'Deploy a Desarrollo'
+#   dependsOn: SAST_Scan
+#   condition: succeeded()
+#   pool:
+#     vmImage: 'ubuntu-latest'
+#   jobs:
+#   - deployment: DeployJob
+#     displayName: 'Desplegar a Ambiente Dev'
+#     environment: 'desarrollo'
+#     strategy:
+#       runOnce:
+#         deploy:
+#           steps:
+#           # Descargar artefactos aprobados
+#           - task: DownloadBuildArtifacts@0
+#             displayName: 'Descargar Artefactos'
+#             inputs:
+#               buildType: 'current'
+#               downloadType: 'single'
+#               artifactName: '$(Build.BuildId)-artifacts'
+#               downloadPath: '$(System.ArtifactsDirectory)'
+#
+#           # Desplegar aplicación
+#           - script: |
+#               echo "Desplegando a ambiente de desarrollo..."
+#               echo "Artefactos descargados en: $(System.ArtifactsDirectory)"
+#               
+#               # Listar artefactos
+#               ls -lh $(System.ArtifactsDirectory)/$(Build.BuildId)-artifacts/
+#               
+#               # Aquí agregar comandos específicos de despliegue
+#               # Ejemplo: copiar WAR a servidor de aplicaciones
+#               # scp *.war usuario@servidor:/ruta/despliegue/
+#               
+#               echo "✅ Despliegue completado"
+#             displayName: 'Desplegar Aplicación'

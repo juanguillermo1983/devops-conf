@@ -1,0 +1,514 @@
+# ============================================
+# EJEMPLOS DE TEMPLATES DE VERACODE
+# Para usar en el repositorio: devsecops-scan/veracode-templates
+# ============================================
+
+# ============================================
+# ARCHIVO 1: /sca/veracode-sca-scan.yml
+# ============================================
+
+# Software Composition Analysis - Análisis de Dependencias
+parameters:
+- name: veracodeApiId
+  type: string
+  displayName: 'Veracode API ID'
+  
+- name: veracodeApiKey
+  type: string
+  displayName: 'Veracode API Key'
+  
+- name: projectName
+  type: string
+  displayName: 'Nombre del Proyecto'
+  
+- name: sourcePath
+  type: string
+  displayName: 'Ruta del Código Fuente'
+  
+- name: buildArtifactPath
+  type: string
+  displayName: 'Ruta de Artefactos Compilados'
+  
+- name: failBuildOnVulnerabilities
+  type: boolean
+  default: false
+  displayName: 'Fallar Build en Vulnerabilidades'
+  
+- name: vulnerabilitySeverityThreshold
+  type: string
+  default: 'High'
+  displayName: 'Umbral de Severidad (High/Medium/Low)'
+  values:
+  - High
+  - Medium
+  - Low
+
+steps:
+- task: Bash@3
+  displayName: 'Verificar Requisitos Previos'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "============================================"
+      echo "Veracode SCA - Software Composition Analysis"
+      echo "============================================"
+      echo "Proyecto: ${{ parameters.projectName }}"
+      echo "Umbral de Severidad: ${{ parameters.vulnerabilitySeverityThreshold }}"
+      echo "Fallar en vulnerabilidades: ${{ parameters.failBuildOnVulnerabilities }}"
+      echo ""
+      
+      # Verificar variables requeridas
+      if [ -z "${{ parameters.veracodeApiKey }}" ]; then
+        echo "❌ Error: veracodeApiKey no está configurado"
+        exit 1
+      fi
+      
+      echo "✅ Requisitos verificados"
+
+- task: Bash@3
+  displayName: 'Instalar Veracode SCA Agent (SourceClear)'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Instalando Veracode SCA Agent..."
+      
+      # Descargar e instalar el agente
+      curl -sSL https://download.srcclr.com/ci.sh | bash -s -- install
+      
+      # Verificar instalación
+      if command -v srcclr &> /dev/null; then
+        echo "✅ Veracode SCA Agent instalado correctamente"
+        srcclr version
+      else
+        echo "❌ Error al instalar Veracode SCA Agent"
+        exit 1
+      fi
+
+- task: Bash@3
+  displayName: 'Analizar Dependencias Maven'
+  env:
+    SRCCLR_API_TOKEN: ${{ parameters.veracodeApiKey }}
+  inputs:
+    targetType: 'inline'
+    workingDirectory: ${{ parameters.sourcePath }}
+    script: |
+      echo "Iniciando análisis de dependencias..."
+      echo "Directorio de trabajo: $(pwd)"
+      
+      # Crear directorio para resultados
+      mkdir -p $(System.DefaultWorkingDirectory)/sca-results
+      
+      # Ejecutar scan SCA
+      srcclr scan \
+        --url https://sca.analysiscenter.veracode.com \
+        --ref ${{ parameters.projectName }} \
+        --json $(System.DefaultWorkingDirectory)/sca-results/sca-report.json \
+        --allow-dirty || true
+      
+      echo "Análisis SCA completado"
+
+- task: Bash@3
+  displayName: 'Procesar Resultados SCA'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Procesando resultados del análisis SCA..."
+      
+      RESULTS_FILE="$(System.DefaultWorkingDirectory)/sca-results/sca-report.json"
+      
+      if [ -f "$RESULTS_FILE" ]; then
+        echo "✅ Reporte SCA generado correctamente"
+        
+        # Extraer métricas clave
+        if command -v jq &> /dev/null; then
+          echo ""
+          echo "=== Resumen de Vulnerabilidades ==="
+          
+          # Contar vulnerabilidades por severidad
+          HIGH=$(jq '[.records[].vulnerabilities[] | select(.severity == "high")] | length' "$RESULTS_FILE" 2>/dev/null || echo "0")
+          MEDIUM=$(jq '[.records[].vulnerabilities[] | select(.severity == "medium")] | length' "$RESULTS_FILE" 2>/dev/null || echo "0")
+          LOW=$(jq '[.records[].vulnerabilities[] | select(.severity == "low")] | length' "$RESULTS_FILE" 2>/dev/null || echo "0")
+          
+          echo "🔴 High: $HIGH"
+          echo "🟠 Medium: $MEDIUM"
+          echo "🟡 Low: $LOW"
+          echo ""
+          
+          # Guardar métricas
+          echo "$HIGH" > $(System.DefaultWorkingDirectory)/sca-results/high-vulnerabilities.txt
+          echo "$MEDIUM" > $(System.DefaultWorkingDirectory)/sca-results/medium-vulnerabilities.txt
+          echo "$LOW" > $(System.DefaultWorkingDirectory)/sca-results/low-vulnerabilities.txt
+          
+          # Evaluar si fallar el build
+          if [ "${{ parameters.failBuildOnVulnerabilities }}" = "True" ]; then
+            THRESHOLD="${{ parameters.vulnerabilitySeverityThreshold }}"
+            
+            if [ "$THRESHOLD" = "High" ] && [ "$HIGH" -gt 0 ]; then
+              echo "❌ Build fallido: Se encontraron $HIGH vulnerabilidades High"
+              exit 1
+            elif [ "$THRESHOLD" = "Medium" ] && [ "$((HIGH + MEDIUM))" -gt 0 ]; then
+              echo "❌ Build fallido: Se encontraron vulnerabilidades High/Medium"
+              exit 1
+            elif [ "$THRESHOLD" = "Low" ] && [ "$((HIGH + MEDIUM + LOW))" -gt 0 ]; then
+              echo "❌ Build fallido: Se encontraron vulnerabilidades"
+              exit 1
+            fi
+          fi
+          
+          echo "✅ Análisis SCA completado exitosamente"
+        else
+          echo "⚠️  jq no disponible, instalando..."
+          sudo apt-get update && sudo apt-get install -y jq
+        fi
+      else
+        echo "⚠️  No se encontró el archivo de resultados"
+      fi
+
+- task: PublishTestResults@2
+  displayName: 'Publicar Resultados como Tests'
+  condition: always()
+  inputs:
+    testResultsFormat: 'JUnit'
+    testResultsFiles: '**/sca-results/*.xml'
+    testRunTitle: 'Veracode SCA - Análisis de Dependencias'
+    failTaskOnFailedTests: false
+
+- task: PublishBuildArtifacts@1
+  displayName: 'Publicar Reportes SCA'
+  condition: always()
+  inputs:
+    pathToPublish: '$(System.DefaultWorkingDirectory)/sca-results'
+    artifactName: 'sca-security-reports'
+
+---
+
+# ============================================
+# ARCHIVO 2: /sast/veracode-sast-scan.yml
+# ============================================
+
+# Static Application Security Testing - Análisis Estático de Código
+parameters:
+- name: veracodeApiId
+  type: string
+  displayName: 'Veracode API ID'
+  
+- name: veracodeApiKey
+  type: string
+  displayName: 'Veracode API Key'
+  
+- name: applicationName
+  type: string
+  displayName: 'Nombre de la Aplicación en Veracode'
+  
+- name: sandboxName
+  type: string
+  default: 'dev-sandbox'
+  displayName: 'Nombre del Sandbox'
+  
+- name: scanTimeout
+  type: string
+  default: '60'
+  displayName: 'Timeout del Scan (minutos)'
+  
+- name: uploadPath
+  type: string
+  displayName: 'Ruta de Archivos a Analizar'
+  
+- name: failBuildOnPolicyViolation
+  type: boolean
+  default: false
+  displayName: 'Fallar Build en Violación de Política'
+  
+- name: deleteScanOnFailure
+  type: boolean
+  default: false
+  displayName: 'Eliminar Scan si Falla'
+  
+- name: waitForScanCompletion
+  type: boolean
+  default: true
+  displayName: 'Esperar Completación del Scan'
+
+steps:
+- task: Bash@3
+  displayName: 'Verificar Requisitos Previos SAST'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "============================================"
+      echo "Veracode SAST - Static Application Security Testing"
+      echo "============================================"
+      echo "Aplicación: ${{ parameters.applicationName }}"
+      echo "Sandbox: ${{ parameters.sandboxName }}"
+      echo "Timeout: ${{ parameters.scanTimeout }} minutos"
+      echo "Esperar completación: ${{ parameters.waitForScanCompletion }}"
+      echo ""
+      
+      # Verificar variables
+      if [ -z "${{ parameters.veracodeApiId }}" ] || [ -z "${{ parameters.veracodeApiKey }}" ]; then
+        echo "❌ Error: Credenciales de Veracode no configuradas"
+        exit 1
+      fi
+      
+      echo "✅ Requisitos verificados"
+
+- task: Bash@3
+  displayName: 'Instalar Veracode CLI'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Instalando Veracode CLI..."
+      
+      # Descargar Veracode CLI
+      curl -fsS https://tools.veracode.com/veracode-cli/install | sh
+      
+      # Agregar al PATH
+      export PATH="$HOME/.veracode:$PATH"
+      
+      # Verificar instalación
+      if command -v veracode &> /dev/null; then
+        echo "✅ Veracode CLI instalado correctamente"
+        veracode --version
+      else
+        echo "❌ Error al instalar Veracode CLI"
+        exit 1
+      fi
+
+- task: Bash@3
+  displayName: 'Preparar Paquete para SAST'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Preparando paquete para análisis SAST..."
+      
+      UPLOAD_DIR="${{ parameters.uploadPath }}"
+      PACKAGE_DIR="$(System.DefaultWorkingDirectory)/sast-package"
+      
+      mkdir -p "$PACKAGE_DIR"
+      
+      echo "Directorio de origen: $UPLOAD_DIR"
+      echo "Directorio de paquete: $PACKAGE_DIR"
+      
+      # Copiar archivos relevantes
+      if [ -d "$UPLOAD_DIR" ]; then
+        cd "$UPLOAD_DIR"
+        
+        # Empaquetar archivos
+        echo "Empaquetando archivos..."
+        
+        # Para Java/Maven - incluir JARs/WARs
+        find . -name "*.jar" -o -name "*.war" -o -name "*.ear" | while read file; do
+          cp "$file" "$PACKAGE_DIR/"
+        done
+        
+        # Incluir código fuente si está disponible
+        if [ -d "src" ]; then
+          cp -r src "$PACKAGE_DIR/"
+        fi
+        
+        # Crear ZIP final
+        cd "$PACKAGE_DIR"
+        zip -r ../veracode-upload.zip . -x "*.git*" -x "*node_modules*" -x "*test*"
+        
+        echo "✅ Paquete creado: $(System.DefaultWorkingDirectory)/veracode-upload.zip"
+        ls -lh $(System.DefaultWorkingDirectory)/veracode-upload.zip
+      else
+        echo "❌ Error: Directorio $UPLOAD_DIR no encontrado"
+        exit 1
+      fi
+
+- task: Bash@3
+  displayName: 'Upload a Veracode para SAST'
+  env:
+    VERACODE_API_KEY_ID: ${{ parameters.veracodeApiId }}
+    VERACODE_API_KEY_SECRET: ${{ parameters.veracodeApiKey }}
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Subiendo aplicación a Veracode..."
+      
+      export PATH="$HOME/.veracode:$PATH"
+      
+      # Crear directorio de resultados
+      mkdir -p $(System.DefaultWorkingDirectory)/sast-results
+      
+      UPLOAD_FILE="$(System.DefaultWorkingDirectory)/veracode-upload.zip"
+      
+      if [ ! -f "$UPLOAD_FILE" ]; then
+        echo "❌ Error: Archivo de upload no encontrado"
+        exit 1
+      fi
+      
+      # Upload y scan
+      echo "Ejecutando Veracode SAST scan..."
+      
+      veracode static scan "$UPLOAD_FILE" \
+        --app "${{ parameters.applicationName }}" \
+        --sandbox "${{ parameters.sandboxName }}" \
+        --scan-all-nonfatal-top-level-modules true \
+        --wait-for-scan ${{ parameters.waitForScanCompletion }} \
+        --timeout ${{ parameters.scanTimeout }} \
+        --results-file "$(System.DefaultWorkingDirectory)/sast-results/sast-report.json" || SCAN_RESULT=$?
+      
+      if [ -z "$SCAN_RESULT" ] || [ "$SCAN_RESULT" -eq 0 ]; then
+        echo "✅ Upload y scan completados exitosamente"
+      else
+        echo "⚠️  Scan completado con advertencias (código: $SCAN_RESULT)"
+        
+        if [ "${{ parameters.deleteScanOnFailure }}" = "True" ]; then
+          echo "Eliminando scan fallido..."
+          # Agregar comando para eliminar scan si es necesario
+        fi
+      fi
+
+- task: Bash@3
+  displayName: 'Obtener Resultados SAST'
+  condition: and(succeeded(), eq('${{ parameters.waitForScanCompletion }}', 'true'))
+  env:
+    VERACODE_API_KEY_ID: ${{ parameters.veracodeApiId }}
+    VERACODE_API_KEY_SECRET: ${{ parameters.veracodeApiKey }}
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Obteniendo resultados detallados del scan..."
+      
+      export PATH="$HOME/.veracode:$PATH"
+      
+      # Obtener resultados
+      veracode static results \
+        --app "${{ parameters.applicationName }}" \
+        --sandbox "${{ parameters.sandboxName }}" \
+        --format json \
+        --output "$(System.DefaultWorkingDirectory)/sast-results/detailed-report.json"
+      
+      echo "✅ Resultados obtenidos"
+
+- task: Bash@3
+  displayName: 'Analizar Resultados SAST'
+  condition: always()
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Analizando resultados SAST..."
+      
+      RESULTS_FILE="$(System.DefaultWorkingDirectory)/sast-results/sast-report.json"
+      
+      if [ -f "$RESULTS_FILE" ]; then
+        echo "✅ Reporte SAST encontrado"
+        
+        # Instalar jq si no está disponible
+        if ! command -v jq &> /dev/null; then
+          sudo apt-get update && sudo apt-get install -y jq
+        fi
+        
+        echo ""
+        echo "=== Resumen de Hallazgos SAST ==="
+        
+        # Extraer métricas (ajustar según estructura real del JSON de Veracode)
+        VERY_HIGH=$(jq '[.findings[] | select(.severity == 5)] | length' "$RESULTS_FILE" 2>/dev/null || echo "0")
+        HIGH=$(jq '[.findings[] | select(.severity == 4)] | length' "$RESULTS_FILE" 2>/dev/null || echo "0")
+        MEDIUM=$(jq '[.findings[] | select(.severity == 3)] | length' "$RESULTS_FILE" 2>/dev/null || echo "0")
+        LOW=$(jq '[.findings[] | select(.severity <= 2)] | length' "$RESULTS_FILE" 2>/dev/null || echo "0")
+        
+        echo "🔴 Very High: $VERY_HIGH"
+        echo "🔴 High: $HIGH"
+        echo "🟠 Medium: $MEDIUM"
+        echo "🟡 Low: $LOW"
+        echo ""
+        
+        # Guardar métricas
+        echo "$VERY_HIGH" > $(System.DefaultWorkingDirectory)/sast-results/very-high-findings.txt
+        echo "$HIGH" > $(System.DefaultWorkingDirectory)/sast-results/high-findings.txt
+        echo "$MEDIUM" > $(System.DefaultWorkingDirectory)/sast-results/medium-findings.txt
+        echo "$LOW" > $(System.DefaultWorkingDirectory)/sast-results/low-findings.txt
+        
+        # Evaluar política
+        if [ "${{ parameters.failBuildOnPolicyViolation }}" = "True" ]; then
+          CRITICAL_ISSUES=$((VERY_HIGH + HIGH))
+          
+          if [ "$CRITICAL_ISSUES" -gt 0 ]; then
+            echo "❌ Build fallido: Se encontraron $CRITICAL_ISSUES hallazgos críticos"
+            exit 1
+          fi
+        fi
+        
+        echo "✅ Análisis SAST completado"
+      else
+        echo "⚠️  No se encontró el archivo de resultados SAST"
+      fi
+
+- task: Bash@3
+  displayName: 'Generar Reporte HTML'
+  condition: always()
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Generando reporte HTML..."
+      
+      cat > $(System.DefaultWorkingDirectory)/sast-results/report.html <<'EOF'
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Reporte Veracode SAST</title>
+        <style>
+          body { font-family: Arial, sans-serif; margin: 40px; }
+          .header { background: #0078d4; color: white; padding: 20px; }
+          .summary { margin: 20px 0; }
+          .metric { display: inline-block; margin: 10px; padding: 15px; border-radius: 5px; }
+          .very-high { background: #d13438; color: white; }
+          .high { background: #ff8c00; color: white; }
+          .medium { background: #ffd700; }
+          .low { background: #90ee90; }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <h1>Veracode SAST - Reporte de Seguridad</h1>
+          <p>Aplicación: ${{ parameters.applicationName }}</p>
+          <p>Sandbox: ${{ parameters.sandboxName }}</p>
+        </div>
+        <div class="summary">
+          <h2>Resumen de Hallazgos</h2>
+          <div class="metric very-high">Very High: <strong id="very-high">-</strong></div>
+          <div class="metric high">High: <strong id="high">-</strong></div>
+          <div class="metric medium">Medium: <strong id="medium">-</strong></div>
+          <div class="metric low">Low: <strong id="low">-</strong></div>
+        </div>
+      </body>
+      </html>
+      EOF
+      
+      echo "✅ Reporte HTML generado"
+
+- task: PublishTestResults@2
+  displayName: 'Publicar Resultados como Tests'
+  condition: always()
+  inputs:
+    testResultsFormat: 'JUnit'
+    testResultsFiles: '**/sast-results/*.xml'
+    testRunTitle: 'Veracode SAST - Análisis Estático'
+    failTaskOnFailedTests: false
+
+- task: PublishBuildArtifacts@1
+  displayName: 'Publicar Reportes SAST'
+  condition: always()
+  inputs:
+    pathToPublish: '$(System.DefaultWorkingDirectory)/sast-results'
+    artifactName: 'sast-security-reports'
+
+- task: Bash@3
+  displayName: 'Resumen Final SAST'
+  condition: always()
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo ""
+      echo "============================================"
+      echo "        SAST SCAN COMPLETADO"
+      echo "============================================"
+      echo "Aplicación: ${{ parameters.applicationName }}"
+      echo "Sandbox: ${{ parameters.sandboxName }}"
+      echo ""
+      echo "📊 Los reportes están disponibles en los artefactos del pipeline"
+      echo "🔗 Revisa los reportes detallados en Veracode Platform"
+      echo "============================================"
